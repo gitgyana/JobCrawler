@@ -14,10 +14,13 @@ from urllib.parse import urljoin, urlparse, parse_qs, quote_plus, urldefrag
 from urllib.robotparser import RobotFileParser
 
 from options import LOCATION_ALIASES, EXP_SYNONYMS, POSTED_WITHIN
-from domain import SEARCH_PEPPERS, BAD_EXT, CLOSED_PHRASES, URL_HINTS, ATS_PATTERNS, CAREER_HINTS, SEED_SOURCES_INDIA, SEED_SOURCES_GLOBAL
+from domain import (SEARCH_PEPPERS, REJECTED_PEPPERS, FORM_HOSTS, SHORTENERS, BAD_EXT, CLOSED_PHRASES, URL_HINTS,
+                    ATS_PATTERNS, CAREER_HINTS, SEED_SOURCES_INDIA, SEED_SOURCES_GLOBAL)
 from helpers import edu_terms, has_term, parse_date, host_of, is_crawl_blocked, is_company_url, ats_evidence, core_tokens, short_title, title_sim, is_aggregator, clean_company, is_ats, company_match, base_domain, compact, role_terms
 from parameters import Params, build_queries
 from extraction import extract_jobs
+from pepper import (JUNK_PATH, build_pepper_queries, harvest_listing_jobs, loose_title_match, looks_job_specific,
+                    looks_like_detail, pepper_base_set, plan_searches, rank_of)
 
 try:
     import requests
@@ -28,11 +31,18 @@ except ImportError:
 warnings.filterwarnings("ignore")
 
 
+# Identify the crawler honestly so websites know who's making the request.
 UA = "Mozilla/5.0 (compatible; DirectJobLinkBot/2.0; personal job research; respects robots.txt)"
+# Reuse these headers for every request. No need to rebuild them each time.
 HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
+# Maximum HTML size to read (1.5 MB). No need to swallow an entire website.
 MAX_BYTES = 1_500_000
+# Maximum URLs allowed in the queue. Keep things under control.
 MAX_QUEUE = 200_000
+# Minimum title similarity (85%) required to accept a job title match. Close enough isn't always the same job.
 MIN_TITLE_SIM = 0.85
+# Give pepper sites 3x the normal crawl allowance. They're here for job listings, so let them contribute more.
+PEPPER_DOMAIN_FACTOR = 3
 
 
 class JobFinder:
@@ -45,13 +55,18 @@ class JobFinder:
         Also prepares URL search terms from the selected job roles and
         builds the filters.
 
+        Also works out which domains count as peppers and how confident
+        a result has to be before it makes it into the output.
+
         Quite a few things to keep track of. Better to get them organized
         before the actual work starts.
 
         Args:
             p (Params): User's job search preferences.
             a (argparse.Namespace): Runtime arguments containing job limits,
-                thread count, and collection duration.
+                thread count, and collection duration. Optional extras:
+                pepper_queries (int, default 6) and min_confidence
+                ("low", "medium" or "high", default "medium").
 
         Returns:
             None
@@ -70,6 +85,8 @@ class JobFinder:
         self.jobs_seen, self.pending, self.results, self.unresolved = set(), [], [], []
         self.search_cache, self.company_cache, self.company_locks, self.ats_cache = {}, {}, {}, {}
         self.url_terms = [x.replace(" ", "-") for r in p.roles for x in role_terms(r) if len(x) > 5][:12]
+        self.pepper_bases = pepper_base_set()
+        self.min_rank = {"low": 1, "medium": 2, "high": 3}.get(getattr(a, "min_confidence", "medium"), 2)
         self._build_filters()
 
 
@@ -176,6 +193,18 @@ class JobFinder:
     # SECTION: queue
 
 
+    def _is_pepper_host(self, host):
+        """
+        Checks whether a host belongs to one of the pepper sites.
+
+        Args:
+            host (str): Hostname to check.
+
+        Returns:
+            bool: True if its base domain is a pepper.
+        """
+        return base_domain(host) in self.pepper_bases
+
     def enqueue(self, url, depth, prio):
         """
         Adds a URL to the search queue if it's worth visiting.
@@ -183,6 +212,11 @@ class JobFinder:
         Cleans up the URL, checks whether it's a valid HTTP link, and
         throws out unwanted file types, duplicates, and domains that have
         already reached their crawl limit.
+
+        Pepper sites get two adjustments. Their policy pages (privacy,
+        terms, guides, tools) are skipped because no job lives there, and
+        their page budget is larger because listing sites are exactly
+        where the jobs are.
 
         If everything looks fine, adds it to the priority queue.
         Higher priority URLs go first. At least the queue knows what
@@ -203,7 +237,13 @@ class JobFinder:
         if url in self.seen or len(self.queue) > MAX_QUEUE:
             return
         h = host_of(url)
-        if is_crawl_blocked(h) or self.domain_count[h] >= self.a.per_domain:
+        if is_crawl_blocked(h):
+            return
+        pepper = self._is_pepper_host(h)
+        if pepper and JUNK_PATH.search(pr.path.lower()):
+            return
+        cap = self.a.per_domain * (PEPPER_DOMAIN_FACTOR if pepper else 1)
+        if self.domain_count[h] >= cap:
             return
         self.seen.add(url)
         self.domain_count[h] += 1
@@ -315,7 +355,7 @@ class JobFinder:
         except Exception:
             return None, url
 
-    
+
     # SECTION: search engines (serialised + cached)
 
 
@@ -328,6 +368,10 @@ class JobFinder:
         Otherwise, tries DuckDuckGo first and falls back to Bing if it
         fails to find anything useful.
 
+        When a pepper is given, the search is restricted to that site
+        with a site: operator. The cache key includes it, so the same
+        query on two different sites doesn't get mixed up.
+
         Adds a short random delay between searches. No need to rush.
         It's a search, not a race. Besides, making too many requests
         too quickly is just asking for trouble.
@@ -336,9 +380,8 @@ class JobFinder:
             q (str): Search query.
             df (str, optional): Date filter passed to DuckDuckGo.
                 Defaults to an empty string.
-            pepper (str, optional): Additional search term or site
-                restriction used to narrow down the results.
-                Defaults to an empty string.
+            pepper (str, optional): Domain to restrict the search to.
+                Defaults to an empty string, which means the whole web.
 
         Returns:
             list[str]: URLs found by the search engines. Returns an
@@ -371,8 +414,8 @@ class JobFinder:
             q (str): Search query.
             df (str): Date filter for the search, or an empty string
                 to search without a date restriction.
-            pepperQuery (str, optional): Additional term used to narrow
-                the search. Defaults to an empty string.
+            pepperQuery (str, optional): Domain to restrict the search to.
+                Defaults to an empty string.
             pepperType (str, optional): Search restriction type.
                 Defaults to 'site'.
 
@@ -381,8 +424,9 @@ class JobFinder:
                 if the request fails or no results are found.
         """
         try:
-            pepper = f"{pepperType}:{pepperQuery}" if pepperQuery != '' else ''
-            url = "https://html.duckduckgo.com/html/?q=" + quote_plus(f"{q} {pepper}") + (f"&df={df}" if df else "")
+            pepper = f"{pepperType}:{pepperQuery}" if pepperQuery else ""
+            query = " ".join(x for x in (q, pepper) if x)
+            url = "https://html.duckduckgo.com/html/?q=" + quote_plus(query) + (f"&df={df}" if df else "")
             r = requests.get(url, headers=HEADERS, timeout=12)
             if r.status_code != 200:
                 return []
@@ -413,8 +457,8 @@ class JobFinder:
 
         Args:
             q (str): Search query to send to Bing.
-            pepperQuery (str, optional): Additional term used to narrow
-                the search. Defaults to an empty string.
+            pepperQuery (str, optional): Domain to restrict the search to.
+                Defaults to an empty string.
             pepperType (str, optional): Search restriction type.
                 Defaults to 'site'.
 
@@ -423,8 +467,9 @@ class JobFinder:
                 if the request fails or nothing useful turns up.
         """
         try:
-            pepper = f"{pepperType}:{pepperQuery}" if pepperQuery != '' else ''
-            r = requests.get("https://www.bing.com/search?q=" + quote_plus(f"{q} {pepper}"), headers=HEADERS, timeout=12)
+            pepper = f"{pepperType}:{pepperQuery}" if pepperQuery else ""
+            query = " ".join(x for x in (q, pepper) if x)
+            r = requests.get("https://www.bing.com/search?q=" + quote_plus(query), headers=HEADERS, timeout=12)
             out = []
             for a in BeautifulSoup(r.text, "html.parser").select("li.b_algo h2 a"):
                 href = a.get("href", "")
@@ -450,20 +495,17 @@ class JobFinder:
         """
         Searches for websites that might have job listings.
 
-        Loads the seed websites based on the selected country and adds
-        them to the crawling queue. Then builds search queries from the
-        user's preferences and runs them across the available search
-        variations (peppers).
+        Loads the seed websites for the selected country and adds them to
+        the crawling queue, along with every pepper's homepage. Then plans
+        the searches: the normal queries on the open web, plus a smaller set
+        of short queries restricted to each pepper with site:.
 
-        Collects the result URLs and adds them to the queue for crawling.
-        Nothing complicated. Just search, collect, and move on.
+        The open web is always searched. The peppers add to it, they don't
+        replace it. The plan interleaves the sources, so if the collection
+        deadline hits early, every source has already had a turn.
 
-        Keeps track of the collection deadline as well. There's no point
-        wasting the entire day searching. We've got other things to do.
-
-        Prints progress as each search finishes, including the active
-        search variation and the number of results found. At least this
-        way, we know whether the search is actually doing anything.
+        Prints one line per search with its source and how many new URLs it
+        actually added to the queue. A search that finds nothing new says so.
 
         Args:
             self: The current job finder instance.
@@ -471,28 +513,31 @@ class JobFinder:
         Returns:
             None
         """
-
         seeds = SEED_SOURCES_INDIA if self.p.country == "India" else SEED_SOURCES_GLOBAL
         for s in seeds:
             self.enqueue(s, 0, 10)
-        queries = build_queries(self.p, self.a.queries)
+        for pep in SEARCH_PEPPERS:
+            self.enqueue(f"https://{pep}/", 0, 11)
+        for bad in REJECTED_PEPPERS:
+            print(f"[pepper] ignoring {bad!r}: not a usable domain (needs a TLD, like example.com)")
+
+        base = build_queries(self.p, self.a.queries)
+        short = build_pepper_queries(self.p, getattr(self.a, "pepper_queries", 6))
+        plan = plan_searches(base, short, SEARCH_PEPPERS)
         df = POSTED_WITHIN.get(self.p.posted_within, ("", 0))[0]
-        print(f"\n[collect] running {len(queries)} discovery searches...")
+        print(f"\n[collect] {len(plan)} discovery searches "
+              f"({len(base)} web + {len(short)} each on {len(SEARCH_PEPPERS)} pepper site(s))...")
 
-        peppers = max(1, len(SEARCH_PEPPERS))
-        for p_idx in range(0, peppers):
-            pepper = SEARCH_PEPPERS[p_idx] if len(SEARCH_PEPPERS) > 0 else ''
-            for i, q in enumerate(queries, 1):
-                if time.time() > self.collect_deadline:
-                    break
-                urls = self.search(q, df, pepper)
-                for u in urls:
-                    self.enqueue(u, 0, 12)
-
-                if pepper != '':
-                    print(f"<{pepper}>")
-                
-                print(f"  [{i}/{len(queries)}] {q[:70]!r} -> {len(urls)} results")
+        for i, (q, pepper) in enumerate(plan, 1):
+            if time.time() > self.collect_deadline:
+                print(f"  [!] collection time is up, skipping the last {len(plan) - i + 1} search(es)")
+                break
+            before = len(self.queue)
+            urls = self.search(q, df, pepper)
+            for u in urls:
+                self.enqueue(u, 0, 13 if pepper else 12)
+            tag = f"site:{pepper}" if pepper else "web"
+            print(f"  [{i}/{len(plan)}] [{tag}] {q[:60]!r} -> {len(urls)} results, {len(self.queue) - before} new")
 
     def process(self, url, depth):
         """
@@ -501,6 +546,10 @@ class JobFinder:
         Fetches the HTML, parses it, and looks for job postings hidden in
         the structured data. Also collects up to 300 links that might lead
         to other useful pages.
+
+        On listing sites, it goes one step further. It reads the outbound
+        "apply" links and turns blog-style posts, which have no structured
+        data at all, into jobs.
 
         Ignores email links, phone links, JavaScript links, and page
         fragments. We're looking for job listings, not random distractions.
@@ -525,6 +574,7 @@ class JobFinder:
         try:
             soup = BeautifulSoup(html, "html.parser")
             jobs = extract_jobs(soup, final)
+            jobs = harvest_listing_jobs(soup, final, jobs)
             links = []
             for a in soup.find_all("a", href=True)[:300]:
                 href = a["href"].strip()
@@ -545,7 +595,9 @@ class JobFinder:
 
         After that, looks through the discovered links and gives each one
         a priority based on useful URL hints, job-related terms, and whether
-        we've already visited its domain.
+        we've already visited its domain. On pepper sites, links that look
+        like individual postings jump the queue and everything else
+        doesn't get a bonus for merely living on the same site.
 
         Stops exploring when the maximum crawl depth is reached.
         No point digging deeper just for the sake of it.
@@ -560,6 +612,7 @@ class JobFinder:
             None
         """
         host = host_of(url)
+        pepper_page = self._is_pepper_host(host)
         got = 0
         for job in jobs:
             if not job["company"]:
@@ -590,7 +643,10 @@ class JobFinder:
             if any(t in low for t in self.url_terms):
                 prio += 2
             if lh == host:
-                prio += 3 if got else 1
+                if pepper_page:
+                    prio += 3 if (got or looks_like_detail(l)) else 0
+                else:
+                    prio += 3 if got else 1
             elif lh not in self.domain_count:
                 prio += 1
             self.enqueue(l, depth + 1, prio)
@@ -769,8 +825,8 @@ class JobFinder:
         usual suspects like /careers, /jobs, and /join-us.
 
         Goes through the pages it manages to fetch, collects ATS identifiers,
-        and saves useful text links with their URLs for later. 
-        Sometimes the job portal is right there. 
+        and saves useful text links with their URLs for later.
+        Sometimes the job portal is right there.
         Sometimes websites make it unnecessarily difficult to find.
 
         Limits the number of pages and links scanned. We have other
@@ -823,7 +879,7 @@ class JobFinder:
                 if 3 < len(t) < 140:
                     info["anchors"].append((t, urljoin(url, a["href"])))
 
-    
+
     # SECTION: ATS public APIs
 
 
@@ -888,7 +944,7 @@ class JobFinder:
         Extracts words of at least three letters from both locations and
         checks if they share any. If they do, adds 0.1. Otherwise, nothing.
 
-        Not exactly a complicated investigation. 
+        Not exactly a complicated investigation.
         One matching word is enough to give it a little credit.
 
         Args:
@@ -911,7 +967,7 @@ class JobFinder:
         highest-scoring result.
 
         Only accepts matches that clear the minimum title similarity.
-        Close enough isn't always good enough. 
+        Close enough isn't always good enough.
         We don't want to send someone to the wrong job application.
 
         Args:
@@ -1004,13 +1060,87 @@ class JobFinder:
             return dict(url=final, confidence="medium (page title match)")
         return None
 
+    def verify_apply_link(self, url, job):
+        """
+        Checks an apply link that a listing site pointed us to.
+
+        Listing sites hand us the employer's apply URL directly, so there's
+        no searching to do. The only questions are: is it really the
+        company's, and is it still open?
+
+        The host has to belong to the company or to an ATS, before and after
+        redirects (URL shorteners get followed). Closed postings are out.
+        A JobPosting or heading that matches the title earns "high".
+        A job-specific URL on a page that opens, but that gives no title
+        evidence (JavaScript careers portals, mostly), earns "medium".
+
+        If robots.txt keeps us from opening the page, the link is still
+        reported as "medium" when it looks job-specific. We're not crawling
+        it, we're passing along a link someone else published. If the page
+        just fails to load, it's "low", and the confidence floor usually
+        drops it. A careers homepage is never a job post, so it's rejected.
+
+        Args:
+            url (str): Apply link taken from a listing page.
+            job (dict): Job it was found for. Needs company and title.
+                Jobs with source == "harvest" get looser title matching,
+                since their titles came from a blog headline.
+
+        Returns:
+            dict | None: {url, confidence} if the link checks out, otherwise None.
+        """
+        comp = job["company"]
+        host = host_of(url)
+        base = base_domain(host)
+        if is_aggregator(host) or host in FORM_HOSTS or base in FORM_HOSTS:
+            return None
+        shortener = base in SHORTENERS
+        if not shortener and not (is_ats(host) or company_match(host, comp)):
+            return None
+        specific = looks_job_specific(url)
+        if not shortener and not self.robots_ok(url):
+            return dict(url=url, confidence="medium (listing apply link, site blocks crawlers)") if specific else None
+        html, final = self.get_html(url)
+        if not html:
+            if shortener or not specific:
+                return None
+            return dict(url=url, confidence="low (listing apply link, page not readable)")
+        fh = host_of(final)
+        fb = base_domain(fh)
+        if is_aggregator(fh) or fh in FORM_HOSTS or fb in FORM_HOSTS:
+            return None
+        if not (is_ats(fh) or company_match(fh, comp)):
+            return None
+        specific = specific or looks_job_specific(final)
+        soup = BeautifulSoup(html, "html.parser")
+        text_l = soup.get_text(" ", strip=True).lower()[:40000]
+        if any(ph in text_l[:8000] for ph in CLOSED_PHRASES):
+            return None
+        same = (lambda a, b: loose_title_match(a, b)) if job.get("source") == "harvest" \
+            else (lambda a, b: title_sim(a, b) >= MIN_TITLE_SIM)
+        for n in extract_jobs(soup, final):
+            if same(job["title"], n["title"]):
+                u = n["url"]
+                ok = u and not is_aggregator(host_of(u)) and (base_domain(host_of(u)) == fb or is_ats(host_of(u)))
+                return dict(url=u if ok else final, confidence="high (listing apply link, JobPosting verified)")
+        if not specific:
+            return None
+        head = soup.find("h1")
+        seen_titles = [head.get_text(" ", strip=True) if head else "", soup.title.get_text(" ", strip=True) if soup.title else ""]
+        if any(same(job["title"], t) for t in seen_titles if t):
+            return dict(url=final, confidence="high (listing apply link, title verified)")
+        return dict(url=final, confidence="medium (listing apply link, page open)")
+
     def resolve(self, job):
         """
         Tries to find the actual application link for a job.
 
-        First checks whether there's still time left. Then investigates the
-        company, looks for its ATS listings, and tries to find a matching
-        job title among the discovered career-page links.
+        First checks whether there's still time left. If the job came from
+        a listing site that exposed its own apply links, those get checked
+        first. They're cheaper than searching and usually right.
+
+        Then investigates the company, looks for its ATS listings, and tries
+        to find a matching job title among the discovered career-page links.
 
         If that doesn't work, searches the company's own domain for the
         job title. As a last attempt, searches the wider web but ignores
@@ -1021,7 +1151,7 @@ class JobFinder:
 
         Args:
             job (dict): Job listing containing the company name, job title,
-                and optional company website URL.
+                optional company website URL and optional apply_links.
 
         Returns:
             dict | None: Application URL with its confidence level if a
@@ -1029,6 +1159,10 @@ class JobFinder:
         """
         if time.time() > self.resolve_deadline:
             return None
+        for u in job.get("apply_links", []):
+            r = self.verify_apply_link(u, job)
+            if r and rank_of(r["confidence"]) >= self.min_rank:
+                return r
         comp, qt = job["company"], short_title(job["title"])
         info = self.company_info(comp, job.get("company_url"))
         if not info:
