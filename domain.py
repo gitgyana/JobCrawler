@@ -1,12 +1,57 @@
-# Extra domains for narrowing down searches.
-# Use these when general searches aren't giving enough useful results.
-SEARCH_PEPPERS = ["campustocareer.info", "jobcore.in", "jobcode.in", "careervisn",]
+import re
+
+# Extra job sites for targeted searches and employer-link discovery.
+# Valid domains are normalized, validated, and automatically added to 
+# the crawler's aggregator and seed lists.
+_RAW_SEARCH_PEPPERS = [
+    "campustocareer.info",
+    "jobcore.in",
+    "jobcode.in",
+    "careervisn.short.gy",
+]
+
+
+def _normalize_pepper(raw):
+    """
+    Cleans up a search domain.
+
+    Takes whatever was entered and strips away site:, the URL scheme,
+    www, and any paths or query parameters. Then checks whether the
+    remaining value looks like a valid domain with a proper TLD.
+
+    If it's invalid, returns None. Better to catch that here than spend
+    time wondering why a search isn't working. Seriously, just enter
+    the domain properly.
+
+    Args:
+        raw (str): Original entry from the search domain list.
+
+    Returns:
+        str | None: Cleaned lowercase domain, or None if the entry is invalid.
+    """
+    s = (raw or "").strip().lower()
+    s = re.sub(r"^site:", "", s)
+    s = re.sub(r"^https?://", "", s)
+    s = re.sub(r"^www\.", "", s)
+    s = s.split("/")[0].split("?")[0].strip()
+    return s if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", s) and len(s.rsplit(".", 1)[1]) >= 2 else None
+
+
+# Clean the list, remove duplicates, and keep invalid entries separate.
+# No reason to search the same domain twice. That'd just waste time.
+SEARCH_PEPPERS, REJECTED_PEPPERS = [], []
+for _raw in _RAW_SEARCH_PEPPERS:
+    _p = _normalize_pepper(_raw)
+    if _p and _p not in SEARCH_PEPPERS:
+        SEARCH_PEPPERS.append(_p)
+    elif not _p:
+        REJECTED_PEPPERS.append(_raw)
 
 
 # Job boards and recruitment platforms.
 # Good for finding job listings, but don't treat them as company websites.
+# Peppers get added at the bottom, so they never need to be listed twice.
 AGG_BASES = {
-    "campustocareer.info", "jobcore.in", "jobcode.in", "careervisn",
     "naukri.com", "indeed.com", "indeed.co.in", "linkedin.com", "glassdoor.com", "glassdoor.co.in", "internshala.com",
     "freshersworld.com", "freshergo.in", "onefresher.com", "getfirsthire.com", "gofresher.co.in", "fresherify.com",
     "freshersnow.com", "apna.co", "shine.com", "timesjobs.com", "foundit.in", "monster.com", "monsterindia.com",
@@ -17,8 +62,8 @@ AGG_BASES = {
     "letsintern.com", "ncs.gov.in", "freshersvoice.com", "sarkariresult.com", "jobsora.com", "learn4good.com",
     "indiajobs.com", "jobrapido.com", "recruit.net", "ambitionbox.com", "jobsdb.com", "seek.com.au", "reed.co.uk",
     "totaljobs.com", "naukrigulf.com", "bebee.com", "lensa.com", "jobgether.com", "himalayas.app", "builtin.com",
-    "angellist.com", "geekwall.in", "jobsforfreshers.in", "freshersjobsadda.com", "offcampusjobs4u.com", 
-}
+    "angellist.com", "geekwall.in", "jobsforfreshers.in", "freshersjobsadda.com", "offcampusjobs4u.com",
+} | set(SEARCH_PEPPERS)
 
 # Social media, business directories, and general information websites.
 # Might help with research, but they're not official company destinations.
@@ -37,6 +82,7 @@ NON_COMPANY_BASES = AGG_BASES | INFO_BASES
 # Known ATS platforms.
 # Companies use these to host their job listings and application pages.
 # Need to recognize them when looking for direct application links.
+# Job boards do not belong here. A board is not an ATS. It just has opinions.
 ATS_BASES = {
     "greenhouse.io", "lever.co", "myworkdayjobs.com", "smartrecruiters.com", "ashbyhq.com", "workable.com",
     "icims.com", "jobvite.com", "taleo.net", "oraclecloud.com", "successfactors.com", "successfactors.eu",
@@ -44,6 +90,15 @@ ATS_BASES = {
     "darwinbox.in", "darwinbox.com", "pinpointhq.com", "personio.de", "personio.com", "teamtailor.com",
     "keka.com", "workdayjobs.com", "eightfold.ai", "phenompeople.com", "avature.net", "rippling.com",
 }
+
+# URL shorteners. Listing sites love hiding the real apply link behind one.
+# We follow these to see where they actually go before trusting them.
+SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "lnkd.in", "goo.gl", "ow.ly", "cutt.ly", "rebrand.ly", "is.gd",
+              "rb.gy", "shorturl.at"}
+
+# Form builders and link hubs. An application form on Google Forms is not a company job post.
+FORM_HOSTS = {"forms.gle", "docs.google.com", "drive.google.com", "forms.office.com", "typeform.com",
+              "airtable.com", "notion.site", "linktr.ee", "wa.me", "t.me"}
 
 # Domains the crawler shouldn't visit.
 # Search engines and social platforms mostly. Nothing useful to crawl here.
@@ -72,7 +127,6 @@ COMPANY_SUFFIXES = {"pvt", "private", "ltd", "limited", "inc", "llc", "llp", "co
 # Use them to collect job details, not as final application destinations. 
 # Verify the actual company link later.
 SEED_SOURCES_INDIA = [
-    "https://campustocareer.info", "https://jobcore.in", "https://jobcode.in", "https://careervisn.short.gy",
     "https://www.freshergo.in", "https://onefresher.com", "https://getfirsthire.com", "https://gofresher.co.in",
     "https://fresherify.com", "https://www.freshersworld.com", "https://internshala.com/jobs",
     "https://apna.co/jobs/freshers-jobs", "https://www.freshersnow.com", "https://www.shine.com",
